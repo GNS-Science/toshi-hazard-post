@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.0] - 2026-12-02
 ### Changed
 - The weighted mean, std and quantiles of each (location, imt) task are calculated straight from the component rates,
   without building the ~345 MB array of composite rates that NSHM_v1.0.4 needs. Each level takes two passes over
