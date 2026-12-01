@@ -1,4 +1,10 @@
-"""Primary functions for calculating an aggregation for a single, site, IMT, etc."""
+"""Primary functions for calculating an aggregation for a single, site, IMT, etc.
+
+calc_aggregation() does one task: it converts the probabilities of the component branches to rates, calculates the
+aggregates of the composite branches with calculate_aggs_from_components(), converts them back to probabilities and
+saves them. The rates of the composite branches are never stored, see calculators.composite_rate_aggs() and
+docs/aggregate_calculation.md for how the aggregates are calculated without them.
+"""
 
 import logging
 import os

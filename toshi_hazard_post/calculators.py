@@ -1,4 +1,22 @@
-"""A collection of calculation functions for hazard aggregation."""
+"""A collection of calculation functions for hazard aggregation.
+
+The aggregates of a task are calculated by composite_rate_aggs(). What it calculates is simple: for each level, sum
+the component rates of every composite branch, then find the weighted mean, std and quantiles of those rates. How it
+does so is arranged to keep the rates out of memory, as storing and reading them took most of the time of a task:
+
+1. composite_rate_bounds() bounds the rates of each level from the component rates, to set the range of the bins.
+2. _pass_a() sums every rate, a small block of branches at a time. Each block gives its part of the mean and std, and
+   each rate is put in a bin by value. Only the bin of each rate is kept.
+3. _target_bins() finds the bins that hold the quantiles from the weight in each bin.
+4. _pass_b() sums again only the rates in or next to those bins.
+5. _select_quantiles() sorts the rates in each of those bins and interpolates the quantiles.
+
+composite_rates(), weighted_avg_and_std() and weighted_quantiles() do the same from stored rates, with bit-identical
+results given the same bounds. They are easier to follow, so read them first. They are used for small tables, and as
+the reference in tests.
+
+See docs/aggregate_calculation.md for a full explanation with a worked example, and which code must be kept in step.
+"""
 
 import logging
 from collections.abc import Sequence
