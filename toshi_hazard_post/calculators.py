@@ -11,11 +11,8 @@ does so is arranged to keep the rates out of memory, as storing and reading them
 4. _pass_b() sums again only the rates in or next to those bins.
 5. _select_quantiles() sorts the rates in each of those bins and interpolates the quantiles.
 
-composite_rates(), weighted_avg_and_std() and weighted_quantiles() do the same from stored rates, with bit-identical
-results given the same bounds. They are easier to follow, so read them first. They are used for small tables, and as
-the reference in tests.
-
-See docs/aggregate_calculation.md for a full explanation with a worked example, and which code must be kept in step.
+See docs/aggregate_calculation.md for a full explanation, starting from a simple version of the same calculation, with
+a worked example and which code must be kept in step.
 """
 
 import logging
@@ -59,40 +56,13 @@ def rate_to_prob(rate: 'npt.NDArray', inv_time: float) -> 'npt.NDArray':
     return 1.0 - np.exp(-inv_time * rate)
 
 
-@jit(nopython=True)
-def composite_rates(branch_index_table: 'npt.NDArray', component_rates: 'npt.NDArray') -> 'npt.NDArray':
-    """Calculate the rates of the composite branches by summing the rates of their component branches.
-
-    Each rate is summed over the component branches in column order, as composite_rate_bounds() relies on.
-
-    The indices are not bounds checked, every entry of branch_index_table must be a valid row of component_rates.
-
-    Args:
-        branch_index_table: composite branches as rows of indices into component_rates (composite branch, component)
-        component_rates: rates of the component branches (component branch, IMTL)
-
-    Returns:
-        rates: hazard rates for the composite branches (IMTL, composite branch)
-    """
-    nbranches, ncomponents = branch_index_table.shape
-    nlevels = component_rates.shape[1]
-    rates = np.empty((nlevels, nbranches))
-    for i in range(nbranches):
-        for j in range(nlevels):
-            rate = 0.0
-            for k in range(ncomponents):
-                rate += component_rates[branch_index_table[i, k], j]
-            rates[j, i] = rate
-    return rates
-
-
 # number of terms in each partial sum of the blocked sums
 SUM_BLOCK_SIZE = 256
 
 
 # The blocked sums accumulate partial sums of SUM_BLOCK_SIZE terms, which are then added together. A running
 # total is only ever added to numbers of a similar size, so the rounding error grows with the number of blocks
-# rather than with the number of terms. weighted_avg_and_std() reduces each level in the same blocks.
+# rather than with the number of terms. _pass_a() reduces each level in the same blocks.
 @jit(nopython=True)
 def _blocked_sum(values: 'npt.NDArray') -> float:
     """Calculate the sum of a one dimensional array."""
@@ -119,26 +89,8 @@ def _block_weights(weights: 'npt.NDArray') -> 'npt.NDArray':
     return block_weight
 
 
-@jit(nopython=True)
-def _shift(values: 'npt.NDArray', weights: 'npt.NDArray', block_weight: 'npt.NDArray') -> float:
-    """A value near the weighted mean to take deviations from: the mean of the first block with weight.
-
-    It is 0.0 if that mean is not finite (a value is infinite, from a probability of 1.0), as the deviations from
-    an infinite shift are all NaN, and the mean would be NaN rather than infinite.
-    """
-    nbranches = values.shape[0]
-    for b in range(block_weight.shape[0]):
-        if block_weight[b] > 0.0:
-            total = 0.0
-            for j in range(b * SUM_BLOCK_SIZE, min((b + 1) * SUM_BLOCK_SIZE, nbranches)):
-                total += weights[j] * values[j]
-            shift = total / block_weight[b]
-            return shift if np.isfinite(shift) else 0.0
-    return 0.0
-
-
 # The block loops below keep 4 partial sums, so that each addition does not wait for the one before it. They are
-# inlined into weighted_avg_and_std(): called once per block, they took about a fifth longer.
+# inlined: called once per block, they took about a fifth longer.
 @jit(nopython=True, inline='always')
 def _block_weighted_sum(values: 'npt.NDArray', weights: 'npt.NDArray', start: int, stop: int, shift: float) -> float:
     """The sum of weights * (values - shift) over branches start to stop."""
@@ -178,61 +130,6 @@ def _block_weighted_sum_sq_dev(
         s0 += weights[j] * d0 * d0
         j += 1
     return (s0 + s1) + (s2 + s3)
-
-
-@jit(nopython=True)
-def weighted_avg_and_std(values: 'npt.NDArray', weights: 'npt.NDArray') -> tuple['npt.NDArray', 'npt.NDArray']:
-    """Calculate weighted average and standard deviation of an array.
-
-    Each level is read from memory once, a block of SUM_BLOCK_SIZE branches at a time. While a block is in cache
-    its weighted sum and the weighted squared deviations from its own mean are found, and the blocks are then
-    combined (Chan et al.): the sum of squared deviations from the mean is the sum over the blocks of their own,
-    plus each block's weight times the squared difference between its mean and the mean. No array the size of
-    values is allocated.
-
-    The deviations are taken from a value near the mean (the mean of the first block with weight) rather than
-    from zero, and not as E[x^2] - mean^2: both lose precision when the standard deviation is much smaller than
-    the mean.
-
-    Args:
-        values: array of values (IMTL, branch)
-        weights: weights of values (branch, ). They do not need to sum to 1.
-
-    Returns:
-        A tuple of (mean, std) where mean is the weighted mean and
-            std is the standard devaition both with size (IMTL, ).
-    """
-    nlevels, nbranches = values.shape
-    if weights.shape[0] != nbranches:
-        raise ValueError("weights must have one entry for each branch of values")
-    sum_weights = _blocked_sum(weights)
-    block_weight = _block_weights(weights)
-    nblocks = block_weight.shape[0]
-    block_mean = np.empty(nblocks)
-    block_sq_dev = np.empty(nblocks)
-    average = np.empty(nlevels)
-    std = np.empty(nlevels)
-    for i in range(nlevels):
-        level = values[i]
-        shift = _shift(level, weights, block_weight)
-        # the means are of the shifted values, values - shift
-        total = 0.0
-        for b in range(nblocks):
-            start = b * SUM_BLOCK_SIZE
-            stop = min(start + SUM_BLOCK_SIZE, nbranches)
-            block_total = _block_weighted_sum(level, weights, start, stop, shift)
-            total += block_total
-            mean_b = block_total / block_weight[b] if block_weight[b] > 0.0 else 0.0
-            block_mean[b] = mean_b
-            block_sq_dev[b] = _block_weighted_sum_sq_dev(level, weights, start, stop, shift, mean_b)
-        mean = total / sum_weights
-        sq_dev = 0.0
-        for b in range(nblocks):
-            difference = block_mean[b] - mean
-            sq_dev += block_sq_dev[b] + block_weight[b] * difference * difference
-        average[i] = shift + mean
-        std[i] = np.sqrt(sq_dev / sum_weights)
-    return (average, std)
 
 
 def cov(mean: 'npt.NDArray', std: 'npt.NDArray') -> 'npt.NDArray':
@@ -551,86 +448,13 @@ def _select_quantiles(
         )
 
 
-def weighted_quantiles(
-    values: 'npt.NDArray',
-    weights: 'npt.NDArray',
-    quantiles: Union[list[float], 'npt.NDArray'],
-    nbins: int = QUANTILE_NBINS,
-    sort_size: int = QUANTILE_SORT_SIZE,
-    bounds: tuple['npt.NDArray', 'npt.NDArray', 'npt.NDArray'] | None = None,
-) -> 'npt.NDArray':
-    """Calculate weighted quantiles of each level of an array.
-
-    The values of a level are put in ascending order, with equal values kept in branch order. Each value sits
-    at the cumulative weight up to and including it, less half its own weight, as a fraction of the total
-    weight. A quantile is linearly interpolated between the values either side of it, and is the smallest or
-    largest value if it is outside of them.
-
-    Only the values near each quantile are sorted, see _select_quantiles(). nbins, sort_size and bounds change
-    the time taken, and the quantiles only by rounding (the cumulative weights are summed in another order).
-
-    Given bounds, each level is read twice rather than three times. Use composite_rate_bounds() for the bounds
-    of composite rates. Bounds that do not hold every value give wrong quantiles.
-
-    Args:
-        values: array of values (IMTL, branch). They must not be NaN.
-        weights: weights of values (branch, ). They do not need to sum to 1.
-        quantiles: quantiles to be found (quantile, ). Values should be in [0,1]
-        nbins: the number of bins that a large set of values are put in, at least 4
-        sort_size: a set of values no larger than this is sorted rather than put in bins
-        bounds: (lo, hi, hi_finite) each with shape (IMTL, ): at most the smallest value, at least the largest
-            value and at least the largest finite value of each level. If lo equals hi, every value of the level
-            is equal to it. If None, they are found from the values.
-
-    Returns:
-        weighted quantiles (quantile, IMTL)
-    """
-    values = np.ascontiguousarray(values, dtype=np.float64)
-    weights = np.ascontiguousarray(weights, dtype=np.float64)
-    if values.ndim != 2 or weights.shape != (values.shape[1],):
-        raise ValueError("weights must have one entry for each branch of values")
-    if values.shape[1] == 0:
-        raise ValueError("values must have at least one branch")
-    # two of the bins are for the smallest and largest values, the rest have to divide the values in between
-    if nbins < 4:
-        raise ValueError("nbins must be at least 4")
-    nlevels = values.shape[0]
-    lo: npt.NDArray[np.float64]
-    hi: npt.NDArray[np.float64]
-    hi_finite: npt.NDArray[np.float64]
-    if bounds is None:
-        has_range = False
-        lo = hi = hi_finite = np.zeros(nlevels)
-    else:
-        has_range = True
-        lo, hi, hi_finite = (np.asarray(bound, dtype=np.float64) for bound in bounds)
-        if not lo.shape == hi.shape == hi_finite.shape == (nlevels,):
-            raise ValueError("bounds must have one entry for each level of values")
-
-    quantiles = np.asarray(quantiles, dtype=np.float64)
-    targets = quantiles * _blocked_sum(weights)
-    # the last quantile is the largest value. If the largest values have no weight they sit at exactly the
-    # total weight, which the weights summed in another order may fall short of
-    targets[quantiles >= 1.0] = np.inf
-    members = np.arange(targets.shape[0])
-    level_quantiles = np.empty(targets.shape[0])
-    wq = np.empty((targets.shape[0], values.shape[0]))
-    for i in range(nlevels):
-        _select_quantiles(
-            values[i], weights, 0.0, targets, members, False, 0.0, 0.0, False, 0.0, 0.0, nbins, sort_size,
-            level_quantiles, has_range, lo[i], hi[i], hi_finite[i],
-        )  # fmt: skip
-        wq[:, i] = level_quantiles
-    return wq
-
-
 def composite_rate_bounds(
     columns: Sequence['npt.NDArray'], component_rates: 'npt.NDArray'
 ) -> tuple['npt.NDArray', 'npt.NDArray', 'npt.NDArray']:
     """Bound the rates of the composite branches of each level, without building them.
 
     A composite rate is the sum of one component rate from each column of the branch index table, added in
-    column order (see composite_rates()). Rounded addition is monotonic, so adding the smallest (largest) rate
+    column order (see _composite_rate()). Rounded addition is monotonic, so adding the smallest (largest) rate
     of each column in the same order bounds every composite rate below (above). The bounds are exact if every
     combination of the component branches of the columns is a composite branch.
 
@@ -641,7 +465,7 @@ def composite_rate_bounds(
 
     Returns:
         (lo, hi, hi_finite) each with shape (IMTL, ): at most the smallest, at least the largest and at least the
-            largest finite composite rate of each level, as weighted_quantiles() takes for its bounds.
+            largest finite composite rate of each level. If lo equals hi, every rate of the level is equal to it.
     """
     nlevels = component_rates.shape[1]
     lo = np.zeros(nlevels)
@@ -661,7 +485,7 @@ COMPOSITE_RATE_AGGS_MAX_NBINS = 65536
 
 @jit(nopython=True, inline='always')
 def _composite_rate(branch_index_table: 'npt.NDArray', i: int, level_rates: 'npt.NDArray', ncomponents: int) -> float:
-    """The rate of composite branch i, summed in column order as composite_rates()."""
+    """The rate of composite branch i, summed in column order as composite_rate_bounds() relies on."""
     # Unrolled for 4 columns: about 40% faster than the loop, with the same additions in the same order. The table
     # has one column per source branch set of the logic tree, and NSHM_v1.0.4 has 4 (Puysegur, Hikurangi-Kermadec,
     # crustal and intra-slab). A model with a different number of source branch sets takes the loop below: the results
@@ -689,8 +513,8 @@ def _pass_a(
 ) -> float:  # fmt: skip
     """Pass A of _composite_rate_aggs() over the rates of one level.
 
-    Sets the mean and the sum of squared deviations of each block of the rates less shift, as
-    weighted_avg_and_std() does, and if binned the bin of each rate, adding its weight and count to the bin.
+    Sets the mean and the sum of squared deviations (from the block's own mean) of each block of the rates less
+    shift, and if binned the bin of each rate, adding its weight and count to the bin.
 
     Returns:
         the weighted sum of the rates less shift
@@ -764,13 +588,15 @@ def _composite_rate_aggs(
     the level (small enough to stay in cache) as it is needed:
 
     pass A: the rates of a block of SUM_BLOCK_SIZE branches are summed into a small buffer, from which their
-            weighted sum and squared deviations are found as weighted_avg_and_std() does, and each rate is put
-            in its quantile bin, as _select_quantiles() does. The bin of each branch is kept.
+            weighted sum and the weighted squared deviations from its own mean are found, and each rate is put in
+            its quantile bin, as _select_quantiles() does. The bin of each branch is kept.
     pass B: the rates in the bins next to the quantiles are summed again and gathered, and the quantiles found
             from them by _select_quantiles().
 
-    Everything is calculated in the same order as composite_rates() followed by weighted_avg_and_std() and
-    weighted_quantiles() with the same bounds, so the results are the same to the bit.
+    The blocks are combined after pass A (Chan et al.): the sum of squared deviations from the mean is the sum over
+    the blocks of their own, plus each block's weight times the squared difference between its mean and the mean.
+    The deviations are taken from a value near the mean (the mean of the first block with weight) rather than from
+    zero, and not as E[x^2] - mean^2: both lose precision when the standard deviation is much smaller than the mean.
     """
     nbranches, ncomponents = branch_index_table.shape
     nlevels = component_rates.shape[1]
@@ -785,7 +611,8 @@ def _composite_rate_aggs(
     nq = quantiles.shape[0]
     targets = quantiles * sum_weights
     for q in range(nq):
-        # as weighted_quantiles()
+        # the last quantile is the largest rate. If the largest rates have no weight they sit at exactly the total
+        # weight, which the weights summed in another order may fall short of
         if quantiles[q] >= 1.0:
             targets[q] = np.inf
     members = np.arange(nq)
@@ -800,7 +627,9 @@ def _composite_rate_aggs(
 
     for j in range(nlevels):
         level_rates = component_rates_t[j]
-        # the shift for the deviations, as _shift()
+        # the value the deviations are taken from. It is 0.0 if the mean of the block is not finite (a rate is
+        # infinite, from a probability of 1.0), as the deviations from an infinite shift are all NaN, and the mean
+        # would be NaN rather than infinite
         shift = 0.0
         for b in range(nblocks):
             if block_weight[b] > 0.0:
@@ -889,16 +718,22 @@ def composite_rate_aggs(
 ) -> tuple['npt.NDArray', 'npt.NDArray', 'npt.NDArray']:
     """Calculate the weighted mean, std and quantiles of each level of the composite rates, without building them.
 
-    The results are the same, to the bit, as those of weighted_avg_and_std() and weighted_quantiles() (with the
-    bounds of composite_rate_bounds()) of the rates from composite_rates(). The composite rates are summed from
-    the component rates as they are needed rather than stored: a (IMTL, composite branch) array is about 345 MB
-    for NSHM_v1.0.4, and reading it from memory took most of the time of an aggregation.
+    The rate of a composite branch is the sum of the rates of its component branches. The composite rates are summed
+    as they are needed rather than stored: a (IMTL, composite branch) array is about 345 MB for NSHM_v1.0.4, and
+    reading it from memory took most of the time of an aggregation.
+
+    For the quantiles, the rates of a level are put in ascending order, with equal rates kept in branch order. Each
+    rate sits at the cumulative weight up to and including it, less half its own weight, as a fraction of the total
+    weight. A quantile is linearly interpolated between the rates either side of it, and is the smallest or largest
+    rate if it is outside of them. Only the rates near each quantile are sorted, see _select_quantiles(). nbins and
+    sort_size change the time taken, and the quantiles only by rounding (the cumulative weights are summed in another
+    order).
 
     The indices are not bounds checked, every entry of branch_index_table must be a valid row of component_rates.
 
     Args:
         branch_index_table: composite branches as rows of indices into component_rates (composite branch, component)
-        component_rates: rates of the component branches (component branch, IMTL)
+        component_rates: rates of the component branches (component branch, IMTL). They must not be NaN.
         weights: weights of the composite branches (composite branch, ). They do not need to sum to 1.
         quantiles: quantiles to be found (quantile, ). Values should be in [0,1]
         columns: the component branches in each column of branch_index_table, see
@@ -910,39 +745,35 @@ def composite_rate_aggs(
         (mean, std, quantiles): the weighted mean and std (IMTL, ) and the weighted quantiles (quantile, IMTL)
     """
     nbranches, ncomponents = branch_index_table.shape
+    if nbranches == 0:
+        raise ValueError("branch_index_table must have at least one composite branch")
     if weights.shape != (nbranches,):
         raise ValueError("weights must have one entry for each composite branch")
     if len(columns) != ncomponents:
         raise ValueError("columns must have one entry for each column of the branch index table")
+    # two of the bins are for the smallest and largest rates, the rest have to divide the rates in between
     if not 4 <= nbins <= COMPOSITE_RATE_AGGS_MAX_NBINS:
         raise ValueError(f"nbins must be from 4 to {COMPOSITE_RATE_AGGS_MAX_NBINS}")
     component_rates = np.ascontiguousarray(component_rates, dtype=np.float64)
     weights = np.ascontiguousarray(weights, dtype=np.float64)
     quantiles = np.asarray(quantiles, dtype=np.float64)
     lo, hi, hi_finite = composite_rate_bounds(columns, component_rates)
-    if nbranches <= sort_size:
-        # the composite rates would all be sorted at once, which _composite_rate_aggs() does not do
-        rates = composite_rates(branch_index_table, component_rates)
-        mean, std = weighted_avg_and_std(rates, weights)
-        wq = weighted_quantiles(rates, weights, quantiles, nbins=nbins, sort_size=sort_size, bounds=(lo, hi, hi_finite))
-        return mean, std, wq
     return _composite_rate_aggs(
         branch_index_table, component_rates, weights, quantiles, lo, hi, hi_finite, nbins, sort_size
     )
 
 
 def warm_up(branch_index_dtype: np.dtype) -> None:
-    """Compile the weighted quantiles and composite rate aggregate kernels, or load them from the numba cache.
+    """Compile the composite rate aggregate kernel, or load it from the numba cache.
 
-    Call this before starting worker processes. Workers that are forked inherit the compiled kernels and workers
-    that are spawned load them from the cache, rather than each of them compiling them for their first task.
+    Call this before starting worker processes. Workers that are forked inherit the compiled kernel and workers
+    that are spawned load it from the cache, rather than each of them compiling it for their first task.
 
     Args:
         branch_index_dtype: the type of the branch index table of the aggregation. The composite rate aggregate
             kernel is compiled for each type, and logic_tree.build_branch_index_table() uses the smallest unsigned
             type that holds the component indices.
     """
-    weighted_quantiles(np.zeros((1, 2)), np.ones(2), [0.5])
     zeros = np.zeros(1)
     _composite_rate_aggs(
         np.zeros((1, 1), dtype=branch_index_dtype), np.zeros((1, 1)), np.ones(1), np.array([0.5]), zeros, zeros, zeros,

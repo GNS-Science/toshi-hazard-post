@@ -58,7 +58,8 @@ def aggs_of_branch_rates(branch_rates, weights, agg_types):
 # use a real logic tree to make sure that component_branches and composite_branches.branches index the same way
 def test_composite_rates_logic_tree(logic_tree, branch_hashes, component_digests, component_rates_all):
     index_table = build_branch_index_table(branch_hashes, component_digests)
-    rates = calculators.composite_rates(index_table, component_rates_all)
+    # (level, composite branch)
+    rates = component_rates_all[index_table].sum(axis=1).T
 
     nbranches = len(logic_tree.composite_branches)
     assert rates.shape == (NLEVELS, nbranches)
@@ -111,15 +112,22 @@ def test_calculate_aggs_from_components(agg_types):
 
     aggs = aggregation_calc.calculate_aggs_from_components(index_table, component_rates, weights, agg_types, columns)
 
-    # the aggregates of the composite rates, with the quantiles found with the bounds that the fused kernel uses
-    rates = calculators.composite_rates(index_table, component_rates)
-    mean, std = calculators.weighted_avg_and_std(rates, weights)
-    bounds = calculators.composite_rate_bounds(columns, component_rates)
-    quantiles = calculators.weighted_quantiles(
-        rates, weights, aggregation_calc._quantile_points(agg_types), bounds=bounds
-    )
-    expected = aggregation_calc._assemble_aggs(agg_types, NLEVELS, mean, std, quantiles)
-    assert aggs.tolist() == expected.tolist()
+    # the definition of each aggregate, worked out from every composite rate
+    rates = component_rates[index_table].sum(axis=1).T
+    total_weight = weights.sum()
+    mean = (weights * rates).sum(axis=1) / total_weight
+    std = np.sqrt((weights * (rates - mean[:, None]) ** 2).sum(axis=1) / total_weight)
+    expected = {'mean': mean, 'std': std, 'cov': std / mean}
+    for agg in agg_types:
+        if agg not in expected:
+            order = np.argsort(rates, axis=1, kind='stable')
+            expected[agg] = np.array(
+                [
+                    np.interp(float(agg), (np.cumsum(weights[o]) - 0.5 * weights[o]) / total_weight, level[o])
+                    for level, o in zip(rates, order, strict=True)
+                ]
+            )
+    np.testing.assert_allclose(aggs, np.array([expected[agg] for agg in agg_types]), rtol=1e-10, strict=True)
 
 
 def test_calculate_aggs_from_components_index_out_of_range():

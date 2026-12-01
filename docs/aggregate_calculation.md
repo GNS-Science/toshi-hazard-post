@@ -78,10 +78,6 @@ calc_aggregation                          aggregation_calc.py: one task
  └─ rate_to_prob, save_aggregations
 ```
 
-If there are no more than `QUANTILE_SORT_SIZE` (4096) composite branches, `composite_rate_aggs()` instead builds the
-rates with `composite_rates()` and passes them to `weighted_avg_and_std()` and `weighted_quantiles()`, as in the simple
-version.
-
 ### 1. Bound the rates: `composite_rate_bounds`
 
 The bins need the range of the rates before any rate has been summed. Each composite rate takes one component rate
@@ -157,8 +153,7 @@ gathered rates are stored, so there is no need to sum them again.
 
 ## A worked example
 
-One level with seven composite branches, six bins, and the median as the only quantile. (So small a set would really
-just be sorted.)
+One level with seven composite branches, six bins, and the median as the only quantile.
 
 ```text
 branch     0    1    2    3    4    5    6
@@ -197,10 +192,8 @@ in step:
 | If you change | Also change | Because |
 |---|---|---|
 | the loop in `_pass_b` | the gather loop in `_select_quantiles` | they are the same loop, one on summed rates and one on stored values |
-| the block loop in `_pass_a` | `weighted_avg_and_std` | they give bit-identical results |
-| `_shift` | the shift in `_composite_rate_aggs` | they give bit-identical results |
 | the rest of `_composite_rate_aggs` after pass A | the end of `_select_quantiles` | it is the top level of that function |
-| the order of addition in `_composite_rate` | `composite_rates` and `composite_rate_bounds` | the bounds only hold if the order is the same |
+| the order of addition in `_composite_rate` | `composite_rate_bounds` | the bounds only hold if the order is the same |
 | the type of `bins` (uint16) | `COMPOSITE_RATE_AGGS_MAX_NBINS` | the bin number has to fit |
 
 Things to know:
@@ -211,9 +204,9 @@ Things to know:
 - **Array bounds are not checked** inside the compiled kernels. `_check_branch_index_table()` checks the table first.
 - **`QUANTILE_NBINS` and `QUANTILE_SORT_SIZE` are tuning values.** They change the time taken, and the quantiles only
   by rounding.
-- **`warm_up()` compiles the kernels before the workers start.** If you change the arguments of a cached kernel, change
-  it too.
+- **`warm_up()` compiles the kernel before the workers start.** If you change the arguments of `_composite_rate_aggs`,
+  change it too.
 
-The tests in `tests/test_calculators.py` are the safety net. `TestCompositeRateAggs` checks that the fast calculation
-is bit-identical to `composite_rates()` followed by `weighted_avg_and_std()` and `weighted_quantiles()` (given the same
-bounds), and other tests check those functions. The kernels are run as plain Python too, where bad array indices do raise an error.
+The tests in `tests/test_calculators.py` are the safety net. They check the results against the definition of each
+aggregate, worked out from every composite rate and by sorting all of them, and against the simple version on this page.
+The kernels are run as plain Python too, where bad array indices do raise an error.

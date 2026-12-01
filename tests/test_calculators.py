@@ -1,5 +1,6 @@
 import json
 import math
+import re
 import unittest
 from pathlib import Path
 
@@ -12,13 +13,11 @@ from toshi_hazard_post.calculators import (
     _block_weighted_sum,
     _block_weighted_sum_sq_dev,
     _blocked_sum,
+    _composite_rate,
     composite_rate_bounds,
-    composite_rates,
     cov,
     prob_to_rate,
     rate_to_prob,
-    weighted_avg_and_std,
-    weighted_quantiles,
 )
 
 
@@ -29,6 +28,31 @@ def run_as_python(monkeypatch):
     for name, value in list(vars(calculators).items()):
         if hasattr(value, "py_func"):
             monkeypatch.setattr(calculators, name, value.py_func)
+
+
+def aggs_of_values(values, weights, quantiles, **kwargs):
+    """The mean, std and quantiles of values (level, branch), each branch its own component branch, so that the
+    values are the composite rates."""
+    nbranches = values.shape[1]
+    index_table = np.arange(nbranches, dtype=np.uint32)[:, None]
+    return calculators.composite_rate_aggs(index_table, values.T, weights, quantiles, [np.arange(nbranches)], **kwargs)
+
+
+def mean_std(values, weights):
+    mean, std, _ = aggs_of_values(values, weights, [])
+    return mean, std
+
+
+def weighted_quantiles(values, weights, quantiles, **kwargs):
+    return aggs_of_values(values, weights, quantiles, **kwargs)[2]
+
+
+def composite_rates(branch_index_table, component_rates):
+    """The rates of the composite branches (level, composite branch), added in column order."""
+    rates = np.zeros((component_rates.shape[1], len(branch_index_table)))
+    for column in branch_index_table.T:
+        rates = rates + component_rates[column].T
+    return rates
 
 
 class TestProbRate(unittest.TestCase):
@@ -74,30 +98,29 @@ def fsum_mean_std(values, weights):
     return np.array(mean), np.array(std)
 
 
+# the kernels compiled, or run as plain Python (see run_as_python)
 @pytest.fixture(params=["jit", "python"])
-def func(request, monkeypatch):
-    """weighted_avg_and_std, compiled or run as plain Python (see run_as_python)."""
+def kernel(request, monkeypatch):
     if request.param == "python":
         run_as_python(monkeypatch)
-        return calculators.weighted_avg_and_std
-    return weighted_avg_and_std
 
 
+@pytest.mark.usefixtures("kernel")
 class TestMeanStd:
-    def test_weighted_avg_and_std(self, func, weights_and_values):
+    def test_stored_values(self, weights_and_values):
         weights, values = weights_and_values
-        mean, std = func(values, weights)
+        mean, std = mean_std(values, weights)
 
         assert mean == pytest.approx(np.array([4.48577620473112, 4.48577620473112 * 2.0]))
         assert std == pytest.approx(np.array([2.6294520822489, 2.6294520822489 * 2.0]))
 
-    def test_matches_numpy(self, func):
+    def test_matches_numpy(self):
         rng = np.random.default_rng(0)
         # (level, branch), with levels that differ by orders of magnitude like a hazard curve
         values = rng.random((5, 1000)) * np.logspace(-1, -7, 5)[:, None]
         weights = rng.random(1000)
 
-        mean, std = func(values, weights)
+        mean, std = mean_std(values, weights)
 
         mean_expected = np.average(values, weights=weights, axis=1)
         variance_expected = np.average((values - mean_expected[:, None]) ** 2, weights=weights, axis=1)
@@ -105,10 +128,10 @@ class TestMeanStd:
         np.testing.assert_allclose(mean, mean_expected, rtol=1e-12)
         np.testing.assert_allclose(std, np.sqrt(variance_expected), rtol=1e-12)
 
-    def test_weights_not_normalized(self, func, weights_and_values):
+    def test_weights_not_normalized(self, weights_and_values):
         weights, values = weights_and_values
-        mean, std = func(values, weights)
-        mean_scaled, std_scaled = func(values, weights * 7.0)
+        mean, std = mean_std(values, weights)
+        mean_scaled, std_scaled = mean_std(values, weights * 7.0)
 
         assert mean_scaled == pytest.approx(mean)
         assert std_scaled == pytest.approx(std)
@@ -116,7 +139,7 @@ class TestMeanStd:
     # an infinite rate comes from a probability of 1.0. It is either in the block the deviations are taken from
     # (the first with weight, after a block without), or in a later block
     @pytest.mark.parametrize("position", [SUM_BLOCK_SIZE, SUM_BLOCK_SIZE + 3, 3 * SUM_BLOCK_SIZE - 1])
-    def test_infinite_value_gives_infinite_mean(self, func, position):
+    def test_infinite_value_gives_infinite_mean(self, position):
         nbranches = 3 * SUM_BLOCK_SIZE
         values = np.vstack((np.linspace(1.0, 2.0, nbranches), np.linspace(1.0, 2.0, nbranches)))
         values[1, position] = np.inf
@@ -124,32 +147,20 @@ class TestMeanStd:
         weights[:SUM_BLOCK_SIZE] = 0.0
         weights[position] = 1.0
 
-        mean, std = func(values, weights)
+        mean, std = mean_std(values, weights)
 
         assert mean[1] == np.inf
         assert np.isnan(std[1])
         # the other level is not affected
         assert mean[0] == pytest.approx(np.average(values[0], weights=weights), rel=1e-12)
 
-    @pytest.mark.parametrize("nweights", [4, 20])
-    def test_weights_must_match_branches(self, func, nweights):
-        values = np.ones((3, 10))
-        with pytest.raises(ValueError, match="one entry for each branch"):
-            func(values, np.ones(nweights))
-
-    def test_rejects_branch_major_values(self, func):
-        # (branch, level) was the layout before the kernel was written for (level, branch)
-        values = np.ones((10, 3))
-        with pytest.raises(ValueError, match="one entry for each branch"):
-            func(values, np.ones(10))
-
-    def test_std_much_smaller_than_mean(self, func):
+    def test_std_much_smaller_than_mean(self):
         # the deviations are taken from a value near the mean, so they keep their precision
         rng = np.random.default_rng(4)
         values = 1e-3 + 1e-12 * rng.random((1, 10_000))
         weights = rng.random(10_000)
 
-        mean, std = func(values, weights)
+        mean, std = mean_std(values, weights)
 
         mean_expected, std_expected = fsum_mean_std(values, weights)
         np.testing.assert_allclose(mean, mean_expected, rtol=1e-14)
@@ -159,7 +170,7 @@ class TestMeanStd:
     # value the deviations are taken from
     @pytest.mark.parametrize("nbranches", [1, 3, SUM_BLOCK_SIZE - 1, SUM_BLOCK_SIZE + 1, 4 * SUM_BLOCK_SIZE + 3])
     @pytest.mark.parametrize("zero_weight_blocks", [0, 2])
-    def test_block_boundaries(self, func, nbranches, zero_weight_blocks):
+    def test_block_boundaries(self, nbranches, zero_weight_blocks):
         rng = np.random.default_rng(nbranches)
         values = np.exp(rng.normal(0.0, 1.0, (2, nbranches)))
         weights = rng.random(nbranches)
@@ -167,15 +178,15 @@ class TestMeanStd:
         if not weights.any():
             weights[-1] = 1.0
 
-        mean, std = func(values, weights)
+        mean, std = mean_std(values, weights)
 
         mean_expected, std_expected = fsum_mean_std(values, weights)
         np.testing.assert_allclose(mean, mean_expected, rtol=1e-14)
         np.testing.assert_allclose(std, std_expected, rtol=1e-13, atol=1e-300)
 
-    def test_zero_mean(self, func, weights_and_values):
+    def test_zero_mean(self, weights_and_values):
         weights, values = weights_and_values
-        mean, std = func(values * 0.0, weights)
+        mean, std = mean_std(values * 0.0, weights)
         weighted_cov = cov(mean, std)
         assert (weighted_cov == 0).all()
 
@@ -186,7 +197,7 @@ def test_mean_std_rounding_error_does_not_grow_with_branches():
     values = rng.random((2, 1_000_000))
     weights = rng.random(1_000_000)
 
-    mean, std = weighted_avg_and_std(values, weights)
+    mean, std = mean_std(values, weights)
 
     sum_weights = math.fsum(weights)
     mean_expected = [math.fsum(weights * level) / sum_weights for level in values]
@@ -237,11 +248,6 @@ def reference_weighted_quantiles(values, weights, quantiles):
     return np.array(wq).T
 
 
-def exact_bounds(values):
-    """The smallest, largest and largest finite value of each level."""
-    return values.min(axis=1), values.max(axis=1), np.where(np.isinf(values), -np.inf, values).max(axis=1)
-
-
 def quantile_cases():
     """Awkward (values with shape (level, branch), weights) pairs, by name."""
     rng = np.random.default_rng(0)
@@ -268,14 +274,7 @@ def quantile_cases():
     }
 
 
-# the quantile kernels compiled, or run as plain Python (see run_as_python)
-@pytest.fixture(params=["jit", "python"])
-def quantile_kernel(request, monkeypatch):
-    if request.param == "python":
-        run_as_python(monkeypatch)
-
-
-@pytest.mark.usefixtures("quantile_kernel")
+@pytest.mark.usefixtures("kernel")
 class TestQuantiles:
     QUANTILES = [0.0, 0.001, 0.005, 0.025, 0.1, 0.25, 0.5, 0.75, 0.9, 0.975, 0.995, 0.999, 1.0]
 
@@ -300,8 +299,8 @@ class TestQuantiles:
 
         np.testing.assert_allclose(aggs, aggs_expected, verbose=True)
 
-    # with the default sizes the values of the cases are sorted directly, the smaller sizes put them in bins and
-    # then put the values of crowded bins in bins again
+    # with the default sizes the values of a bin are sorted, with the smaller sizes the values of crowded bins are
+    # put in bins again
     @pytest.mark.parametrize("nbins,sort_size", [(calculators.QUANTILE_NBINS, 4096), (64, 16), (4, 1)])
     @pytest.mark.parametrize("case", quantile_cases().keys())
     def test_matches_sorting_every_value(self, case, nbins, sort_size):
@@ -313,35 +312,26 @@ class TestQuantiles:
         assert quantiles.shape == (len(self.QUANTILES), values.shape[0])
         np.testing.assert_allclose(quantiles, expected, rtol=1e-10)
 
-    @pytest.mark.parametrize("slack", [0.0, 0.5], ids=["exact", "loose"])
+    @pytest.mark.parametrize("nbins,sort_size", [(calculators.QUANTILE_NBINS, 4096), (64, 16)])
     @pytest.mark.parametrize("case", quantile_cases().keys())
-    def test_bounds_match_sorting_every_value(self, case, slack):
-        # the bounds only have to hold every value of a level: they set the bins, not the quantiles
+    def test_loose_bounds(self, case, nbins, sort_size):
+        # the bounds only have to hold every value of a level: they set the bins, not the quantiles. Two component
+        # branches that no composite branch uses, but which are listed in its column, widen them
         values, weights = quantile_cases()[case]
-        lo, hi, hi_finite = exact_bounds(values)
-        widen = slack * (1.0 + np.abs(lo))
+        nbranches = values.shape[1]
+        smallest = values.min(axis=1)
+        largest_finite = np.where(np.isinf(values), -np.inf, values).max(axis=1)
+        widen = 0.5 * (1.0 + np.abs(smallest))
+        component_rates = np.vstack((values.T, smallest - widen, largest_finite + widen))
+        index_table = np.arange(nbranches, dtype=np.uint32)[:, None]
 
-        quantiles = weighted_quantiles(
-            values, weights, self.QUANTILES, nbins=64, sort_size=16, bounds=(lo - widen, hi + widen, hi_finite + widen)
-        )
+        _, _, quantiles = calculators.composite_rate_aggs(
+            index_table, component_rates, weights, self.QUANTILES, [np.arange(nbranches + 2)],
+            nbins=nbins, sort_size=sort_size,
+        )  # fmt: skip
 
         expected = reference_weighted_quantiles(values, weights, self.QUANTILES)
         np.testing.assert_allclose(quantiles, expected, rtol=1e-10)
-
-    @pytest.mark.parametrize("case", ["hazard curve like", "mostly zero", "an infinite value", "all equal"])
-    def test_exact_bounds_are_what_the_kernel_finds(self, case):
-        values, weights = quantile_cases()[case]
-
-        with_bounds = weighted_quantiles(
-            values, weights, self.QUANTILES, nbins=64, sort_size=16, bounds=exact_bounds(values)
-        )
-        without = weighted_quantiles(values, weights, self.QUANTILES, nbins=64, sort_size=16)
-
-        assert np.array_equal(with_bounds, without)
-
-    def test_bounds_must_have_one_entry_for_each_level(self):
-        with pytest.raises(ValueError, match="one entry for each level"):
-            weighted_quantiles(np.ones((3, 10)), np.ones(10), [0.5], bounds=(np.ones(2), np.ones(2), np.ones(2)))
 
     def test_equal_values_are_in_branch_order(self):
         # the weight of the last of the equal values sets where interpolation to the next value starts, so
@@ -374,24 +364,6 @@ class TestQuantiles:
         assert np.array_equal(values, values_before)
         assert np.array_equal(weights, weights_before)
 
-    @pytest.mark.parametrize("nweights", [4, 20])
-    def test_weights_must_match_branches(self, nweights):
-        with pytest.raises(ValueError, match="one entry for each branch"):
-            weighted_quantiles(np.ones((3, 10)), np.ones(nweights), [0.5])
-
-    def test_rejects_one_dimensional_values(self):
-        # a single level was the argument before the quantiles were calculated for every level at once
-        with pytest.raises(ValueError, match="one entry for each branch"):
-            weighted_quantiles(np.ones(10), np.ones(10), [0.5])
-
-    def test_rejects_no_branches(self):
-        with pytest.raises(ValueError, match="at least one branch"):
-            weighted_quantiles(np.ones((3, 0)), np.ones(0), [0.5])
-
-    def test_rejects_too_few_bins(self):
-        with pytest.raises(ValueError, match="nbins"):
-            weighted_quantiles(np.ones((3, 10)), np.ones(10), [0.5], nbins=3)
-
 
 def test_quantiles_of_many_branches():
     # enough branches that the default sizes put the values in bins, with ties and levels of all zeros
@@ -406,41 +378,6 @@ def test_quantiles_of_many_branches():
     wq = weighted_quantiles(values, weights, quantiles)
 
     np.testing.assert_allclose(wq, reference_weighted_quantiles(values, weights, quantiles), rtol=1e-10)
-
-
-def test_warm_up_compiles_the_kernel_for_the_types_of_an_aggregation():
-    calculators.warm_up(np.dtype(np.uint16))
-    signatures = list(calculators._select_quantiles.signatures)
-    # float64 values in C order with an 8 quantile list, the types of an aggregation
-    rng = np.random.default_rng(3)
-    weighted_quantiles(rng.random((2, 10_000)), rng.random(10_000), [0.005, 0.025, 0.1, 0.5, 0.9, 0.975, 0.995, 1.0])
-    assert len(signatures) == 1
-    assert calculators._select_quantiles.signatures == signatures
-
-
-@pytest.mark.parametrize("func", [composite_rates, composite_rates.py_func], ids=["jit", "python"])
-@pytest.mark.parametrize("index_dtype", [np.uint8, np.uint16, np.uint32, np.int64])
-def test_composite_rates(func, index_dtype):
-    # 3 component branches x 2 levels
-    component_rates = np.array([[1.0, 2.0], [10.0, 20.0], [100.0, 200.0]])
-    # 4 composite branches x 2 component branches
-    branch_index_table = np.array([[0, 1], [2, 2], [1, 0], [0, 2]], dtype=index_dtype)
-
-    rates = func(branch_index_table, component_rates)
-
-    # (level, composite branch)
-    assert rates.shape == (2, 4)
-    assert rates.tolist() == [[11.0, 200.0, 11.0, 101.0], [22.0, 400.0, 22.0, 202.0]]
-
-
-@pytest.mark.parametrize("func", [composite_rates, composite_rates.py_func], ids=["jit", "python"])
-def test_composite_rates_single_component(func):
-    component_rates = np.array([[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]])
-    branch_index_table = np.array([[1], [0], [1]], dtype=np.uint16)
-
-    rates = func(branch_index_table, component_rates)
-
-    assert rates.tolist() == [[10.0, 1.0, 10.0], [20.0, 2.0, 20.0], [30.0, 3.0, 30.0]]
 
 
 def composite_rate_case():
@@ -482,23 +419,19 @@ def test_composite_rate_bounds_are_exact_for_every_combination():
     assert hi[2] == np.inf and np.isfinite(hi_finite[2])
 
 
-@pytest.mark.parametrize("func", [composite_rates, composite_rates.py_func], ids=["jit", "python"])
-def test_composite_rates_addition_order(func):
-    # each rate is summed in column order, which composite_rate_bounds() and the composite rate aggregate kernel
-    # rely on to give bit-identical results
+@pytest.mark.parametrize("func", [_composite_rate, _composite_rate.py_func], ids=["jit", "python"])
+@pytest.mark.parametrize("index_dtype", [np.uint8, np.uint16, np.uint32])
+# 4 columns is unrolled, the others take the loop
+@pytest.mark.parametrize("ncomponents", [1, 2, 3, 4, 5])
+def test_composite_rate_is_summed_in_column_order(func, index_dtype, ncomponents):
+    # composite_rate_bounds() relies on the order, so this must be bit-identical
     rng = np.random.default_rng(7)
-    component_rates = rng.random((7, 5))
-    branch_index_table = rng.integers(0, 7, (10, 3)).astype(np.uint16)
-    expected = np.empty((5, 10))
-    for i, row in enumerate(branch_index_table):
-        for j in range(5):
-            expected[j, i] = ((0.0 + component_rates[row[0], j]) + component_rates[row[1], j]) + component_rates[
-                row[2], j
-            ]
+    level_rates = rng.random(30)
+    branch_index_table = rng.integers(0, 30, (200, ncomponents)).astype(index_dtype)
 
-    rates = func(branch_index_table, component_rates)
+    rates = [func(branch_index_table, i, level_rates, ncomponents) for i in range(200)]
 
-    assert rates.tolist() == expected.tolist()
+    assert rates == composite_rates(branch_index_table, level_rates[:, None])[0].tolist()
 
 
 def component_aggs_case(ncomponents, nbranches):
@@ -516,70 +449,60 @@ def component_aggs_case(ncomponents, nbranches):
     return branch_index_table, component_rates, weights, columns
 
 
-def aggs_of_composite_rates(branch_index_table, component_rates, weights, quantiles, columns, nbins, sort_size):
-    """Mean, std and quantiles of the composite rates, from the composite rates array."""
-    rates = composite_rates(branch_index_table, component_rates)
-    mean, std = weighted_avg_and_std(rates, weights)
-    bounds = composite_rate_bounds(columns, component_rates)
-    wq = weighted_quantiles(rates, weights, quantiles, nbins=nbins, sort_size=sort_size, bounds=bounds)
-    return mean, std, wq
-
-
 COMPONENT_AGGS_QUANTILES = [0.0, 0.005, 0.01, 0.1, 0.5, 0.9, 0.975, 1.0]
 
 
-# the composite rate aggregate kernels compiled, or run as plain Python (see run_as_python)
-@pytest.fixture(params=["jit", "python"])
-def component_aggs_kernel(request, monkeypatch):
-    if request.param == "python":
-        run_as_python(monkeypatch)
-
-
-@pytest.mark.usefixtures("component_aggs_kernel")
+@pytest.mark.usefixtures("kernel")
 class TestCompositeRateAggs:
+    FINITE = [0, 1, 2, 4, 5]  # level 3 has an infinite rate, which has no meaningful mean
+
+    def check(self, case, **kwargs):
+        """Check the aggregates against their definitions, worked out from every composite rate."""
+        table, component_rates, weights, columns = case
+        rates = composite_rates(table, component_rates)
+
+        mean, std, wq = calculators.composite_rate_aggs(
+            table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns, **kwargs
+        )
+
+        expected_mean, expected_std = fsum_mean_std(rates[self.FINITE], weights)
+        np.testing.assert_allclose(mean[self.FINITE], expected_mean, rtol=1e-12)
+        np.testing.assert_allclose(std[self.FINITE], expected_std, rtol=1e-10, atol=1e-300)
+        expected_wq = reference_weighted_quantiles(rates, weights, COMPONENT_AGGS_QUANTILES)
+        np.testing.assert_allclose(wq, expected_wq, rtol=1e-10)
+
     # the NSHM tables have 4 columns, which has its own loop
     @pytest.mark.parametrize("ncomponents", [4, 3, 1])
     # small bins and sorts, so that the bins holding the quantiles are put in bins again
     @pytest.mark.parametrize("nbins, sort_size", [(64, 16), (16384, 4096)])
-    def test_same_as_from_composite_rates(self, ncomponents, nbins, sort_size):
-        table, component_rates, weights, columns = component_aggs_case(ncomponents, 5000)
-
-        actual = calculators.composite_rate_aggs(
-            table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns, nbins=nbins, sort_size=sort_size
-        )
-
-        expected = aggs_of_composite_rates(
-            table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns, nbins, sort_size
-        )
-        # bit-identical, with NaN equal to NaN (the mean and std of the level with an infinite rate)
-        for a, e in zip(actual, expected, strict=True):
-            np.testing.assert_array_equal(a, e, strict=True)
-
-    def test_small_table_is_sorted(self):
-        table, component_rates, weights, columns = component_aggs_case(4, 50)
-
-        actual = calculators.composite_rate_aggs(table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns)
-
-        expected = aggs_of_composite_rates(
-            table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns, 16384, 4096
-        )
-        # bit-identical, with NaN equal to NaN (the mean and std of the level with an infinite rate)
-        for a, e in zip(actual, expected, strict=True):
-            np.testing.assert_array_equal(a, e, strict=True)
+    # tables smaller and larger than the default sort_size
+    @pytest.mark.parametrize("nbranches", [50, 5000])
+    def test_against_definition(self, ncomponents, nbins, sort_size, nbranches):
+        self.check(component_aggs_case(ncomponents, nbranches), nbins=nbins, sort_size=sort_size)
 
     def test_leading_blocks_without_weight(self):
-        # the deviations are taken from the mean of the first block with weight, worked out by the kernel itself
-        # rather than by _shift(), so the blocks before it must be skipped the same way
+        # the deviations are taken from the mean of the first block with weight, so the blocks before it are skipped
         table, component_rates, weights, columns = component_aggs_case(4, 5000)
         weights[: 2 * SUM_BLOCK_SIZE + 5] = 0.0
 
-        actual = calculators.composite_rate_aggs(
-            table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns, nbins=64, sort_size=16
-        )
+        self.check((table, component_rates, weights, columns), nbins=64, sort_size=16)
 
-        expected = aggs_of_composite_rates(table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns, 64, 16)
-        for a, e in zip(actual, expected, strict=True):
-            np.testing.assert_array_equal(a, e, strict=True)
+    def test_docs_simple_version(self):
+        # the simple version of the calculation in the docs gives the same results
+        docs = Path(__file__).parent.parent / 'docs' / 'aggregate_calculation.md'
+        code = re.search(r"```python\n(.*?)```", docs.read_text(), re.DOTALL)
+        assert code is not None
+        namespace = {"np": np}
+        exec(code.group(1), namespace)
+        table, component_rates, weights, columns = component_aggs_case(4, 5000)
+        component_rates = component_rates[:, [0, 1, 2, 4, 5]]
+        quantiles = [0.005, 0.01, 0.1, 0.5, 0.9, 0.975]
+        args = (table, component_rates, weights, quantiles)
+
+        expected = namespace["simple_aggs"](*args)  # type: ignore[operator]
+
+        for a, e in zip(calculators.composite_rate_aggs(*args, columns), expected, strict=True):
+            np.testing.assert_allclose(a, e, rtol=1e-10, strict=True)
 
     def test_infinite_rate_gives_infinite_mean(self):
         # component 2 is in the first column and drawn by about one in six composite branches, so its infinite
@@ -599,26 +522,13 @@ class TestCompositeRateAggs:
 
         mean, std, wq = calculators.composite_rate_aggs(table, component_rates, weights, [], columns)
 
-        expected_mean, expected_std = weighted_avg_and_std(composite_rates(table, component_rates), weights)
+        # bit-identical: the mean and std do not depend on the quantiles
+        expected_mean, expected_std, _ = calculators.composite_rate_aggs(
+            table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns
+        )
         assert wq.shape == (0, 6)
         np.testing.assert_array_equal(mean, expected_mean, strict=True)
         np.testing.assert_array_equal(std, expected_std, strict=True)
-
-    def test_against_definition(self):
-        table, component_rates, weights, columns = component_aggs_case(4, 20_000)
-        rates = composite_rates(table, component_rates)
-
-        mean, std, wq = calculators.composite_rate_aggs(
-            table, component_rates, weights, COMPONENT_AGGS_QUANTILES, columns, nbins=64, sort_size=16
-        )
-
-        finite = [0, 1, 2, 4, 5]  # level 3 has an infinite rate, which has no meaningful mean
-        expected_mean, expected_std = fsum_mean_std(rates[finite], weights)
-        np.testing.assert_allclose(mean[finite], expected_mean, rtol=1e-12)
-        np.testing.assert_allclose(std[finite], expected_std, rtol=1e-10, atol=1e-300)
-        np.testing.assert_allclose(
-            wq, reference_weighted_quantiles(rates, weights, COMPONENT_AGGS_QUANTILES), rtol=1e-10
-        )
 
 
 @pytest.mark.parametrize(
@@ -627,6 +537,8 @@ class TestCompositeRateAggs:
         (dict(nbins=3), "nbins"),
         (dict(nbins=65537), "nbins"),
         (dict(weights=np.ones(7)), "weights"),
+        (dict(weights=np.ones(20)), "weights"),
+        (dict(branch_index_table=np.zeros((0, 2), dtype=np.uint16), weights=np.ones(0)), "at least one"),
         (dict(columns=[np.arange(2)]), "columns"),
     ],
 )

@@ -48,7 +48,7 @@ The distinction drives the whole data model:
 - **Component branch** (`HazardComponentBranch`) — one SRM branch plus its TRT-matched GMCM branches. This is the smallest unit with a stored realization, and there are relatively few of them. Used to *query* the dataset.
 - **Composite branch** (`HazardCompositeBranch`) — one full realization of the entire logic tree, formed by the cartesian product across branch sets. There are millions for a production model. Used to *aggregate*.
 
-Rates are additive, probabilities are not — hence the prob→rate→aggregate→prob round trip. A composite branch's rate is the plain sum of its component branches' rates (`calculators.composite_rates`).
+Rates are additive, probabilities are not — hence the prob→rate→aggregate→prob round trip. A composite branch's rate is the plain sum of its component branches' rates (`calculators._composite_rate`).
 
 `HazardLogicTree` drops GMCM branch sets whose TRT is absent from the source tree, then produces two big arrays: `weights` (one per composite branch) and `branch_hash_table` (each composite branch as a list of component digests).
 
